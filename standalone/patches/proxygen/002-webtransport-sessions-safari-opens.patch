@@ -1,0 +1,155 @@
+--- a/proxygen/httpserver/samples/hq/HQServer.cpp
++++ b/proxygen/httpserver/samples/hq/HQServer.cpp
+@@ -143,6 +143,7 @@
+     {proxygen::SettingsId::_HQ_DATAGRAM_RFC, 1},
+     {proxygen::SettingsId::ENABLE_WEBTRANSPORT, 1},
+     {proxygen::SettingsId::H3_WT_MAX_SESSIONS, 1},
++    {proxygen::SettingsId::H3_WT_MAX_SESSIONS_DRAFT07, 1},
+ };
+ 
+ HQServerTransportFactory::HQServerTransportFactory(
+--- a/proxygen/lib/http/codec/H3EarlyDataHandler.cpp
++++ b/proxygen/lib/http/codec/H3EarlyDataHandler.cpp
+@@ -44,6 +44,7 @@
+     case hq::SettingId::QPACK_BLOCKED_STREAMS:
+     case hq::SettingId::MAX_HEADER_LIST_SIZE:
+     case hq::SettingId::H3_WT_MAX_SESSIONS:
++    case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+     case hq::SettingId::WT_INITIAL_MAX_DATA:
+       return true;
+     case hq::SettingId::ENABLE_CONNECT_PROTOCOL:
+--- a/proxygen/lib/http/codec/HQControlCodec.cpp
++++ b/proxygen/lib/http/codec/HQControlCodec.cpp
+@@ -98,6 +98,7 @@
+       case hq::SettingId::MAX_HEADER_LIST_SIZE:
+       case hq::SettingId::QPACK_BLOCKED_STREAMS:
+       case hq::SettingId::H3_WT_MAX_SESSIONS:
++      case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+       case hq::SettingId::WT_INITIAL_MAX_DATA:
+         break;
+       case hq::SettingId::ENABLE_CONNECT_PROTOCOL:
+--- a/proxygen/lib/http/codec/HQFramer.cpp
++++ b/proxygen/lib/http/codec/HQFramer.cpp
+@@ -108,6 +108,7 @@
+     case SettingId::H3_WT_MAX_SESSIONS:
+     case SettingId::WT_INITIAL_MAX_DATA:
+     case SettingId::WT_ENABLED:
++    case SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+       return value;
+   }
+   return folly::none;
+--- a/proxygen/lib/http/codec/HQFramer.h
++++ b/proxygen/lib/http/codec/HQFramer.h
+@@ -104,6 +104,7 @@
+   H3_WT_MAX_SESSIONS = 0x14e9cd29,
+   WT_INITIAL_MAX_DATA = 0x2b61,
+   WT_ENABLED = 0x2c7cf000,
++  H3_WT_MAX_SESSIONS_DRAFT07 = 0xc671706a,
+ };
+ 
+ using SettingValue = uint64_t;
+--- a/proxygen/lib/http/codec/HQUtils.cpp
++++ b/proxygen/lib/http/codec/HQUtils.cpp
+@@ -99,6 +99,8 @@
+       return hq::SettingId::WT_INITIAL_MAX_DATA;
+     case proxygen::SettingsId::H3_WT_ENABLED:
+       return hq::SettingId::WT_ENABLED;
++    case proxygen::SettingsId::H3_WT_MAX_SESSIONS_DRAFT07:
++      return hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07;
+     default:
+       return folly::none; // this setting has no meaning in HQ
+   }
+@@ -126,6 +128,8 @@
+       return proxygen::SettingsId::WT_INITIAL_MAX_DATA;
+     case hq::SettingId::WT_ENABLED:
+       return proxygen::SettingsId::H3_WT_ENABLED;
++    case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
++      return proxygen::SettingsId::H3_WT_MAX_SESSIONS_DRAFT07;
+   }
+   return folly::none;
+ }
+--- a/proxygen/lib/http/codec/SettingsId.h
++++ b/proxygen/lib/http/codec/SettingsId.h
+@@ -44,6 +44,10 @@
+   ENABLE_WEBTRANSPORT = 0x2b603742,
+   H3_WT_MAX_SESSIONS = 0x14e9cd29,
+   H3_WT_ENABLED = 0x2c7cf000,
++  // SETTINGS_WEBTRANSPORT_MAX_SESSIONS as drafts 06 and 07 numbered it. Safari
++  // (26.x, WebTransport in Network.framework) opens no session to a server
++  // that does not send it, whatever else the server sends.
++  H3_WT_MAX_SESSIONS_DRAFT07 = 0xc671706a,
+ };
+ 
+ using SettingPair = std::pair<SettingsId, uint32_t>;
+--- a/proxygen/lib/http/coro/HTTPCoroSession.cpp
++++ b/proxygen/lib/http/coro/HTTPCoroSession.cpp
+@@ -794,6 +794,7 @@
+           break;
+         case hq::SettingId::ENABLE_WEBTRANSPORT:
+         case hq::SettingId::H3_WT_MAX_SESSIONS:
++        case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+         case hq::SettingId::WT_INITIAL_MAX_DATA:
+         case hq::SettingId::WT_ENABLED:
+           // TODO
+@@ -1639,6 +1640,7 @@
+           break;
+         case hq::SettingId::ENABLE_WEBTRANSPORT:
+         case hq::SettingId::H3_WT_MAX_SESSIONS:
++        case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+         case hq::SettingId::WT_INITIAL_MAX_DATA:
+         case hq::SettingId::WT_ENABLED:
+           // TODO
+--- a/proxygen/lib/http/session/HQSession.cpp
++++ b/proxygen/lib/http/session/HQSession.cpp
+@@ -231,11 +231,10 @@
+   if (ingressLimitExceeded()) {
+     sock_->pauseRead(id);
+   }
+-  if (id == 0 && version_ == HQVersion::HQ) {
+-    // generate grease frame
+-    auto res = hq::writeGreaseFrame(hqStream->writeBuf_);
+-    VLOG_IF(2, !res) << __func__ << " ::writeGreaseFrame err " << *this;
+-  }
++  // No GREASE frame ahead of the response here. Safari (26.x) does not skip a
++  // reserved frame type before the response HEADERS, so the first request on
++  // a connection, which is where a WebTransport CONNECT goes, never completes:
++  // the session hangs until the transaction times out.
+ }
+ 
+ void HQSession::onBidirectionalStreamsAvailable(
+@@ -859,6 +858,7 @@
+         case hq::SettingId::H3_DATAGRAM:
+         case hq::SettingId::H3_DATAGRAM_RFC:
+         case hq::SettingId::H3_WT_MAX_SESSIONS:
++        case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+         case hq::SettingId::WT_INITIAL_MAX_DATA:
+           break;
+         case hq::SettingId::WT_ENABLED:
+@@ -1696,6 +1696,7 @@
+           supportsWebTransport_.set(folly::to_underlying(SettingEnabled::PEER));
+           break;
+         case hq::SettingId::H3_WT_MAX_SESSIONS:
++        case hq::SettingId::H3_WT_MAX_SESSIONS_DRAFT07:
+           VLOG(3) << "Peer sent WEBTRANSPORT_MAX_SESSIONS=" << setting.value;
+           supportsWebTransport_.set(folly::to_underlying(SettingEnabled::PEER));
+           break;
+@@ -2498,7 +2499,18 @@
+   peerAddr_ = quic::toFollySocketAddress(sock_->getPeerAddress());
+   // TODO: invoke socket.start() here
+   resetTimeout();
+-  detail::setEgressWtH3Settings(egressSettings_);
++  if (isDownstream(direction_)) {
++    // A server announces no WebTransport flow-control settings, including the
++    // ones setEgressWtH3Settings adds once H3_WT_ENABLED is on: Safari (26.x)
++    // opens no session to a server that sends WT_INITIAL_MAX_DATA or the
++    // WT_INITIAL_MAX_STREAMS pair, at any value. Nothing on this side
++    // enforces the figure (WebTransportImpl's receive window starts at
++    // kMaxVarInt), so leaving it out changes no limit, only what the peer is
++    // told. A client still announces them.
++    egressSettings_.unsetSetting(SettingsId::WT_INITIAL_MAX_DATA);
++  } else {
++    detail::setEgressWtH3Settings(egressSettings_);
++  }
+ }
+ 
+ void HQSession::HQStreamTransportBase::checkForDetach() {
