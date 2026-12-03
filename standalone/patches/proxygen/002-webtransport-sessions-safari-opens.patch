@@ -133,17 +133,23 @@
            VLOG(3) << "Peer sent WEBTRANSPORT_MAX_SESSIONS=" << setting.value;
            supportsWebTransport_.set(folly::to_underlying(SettingEnabled::PEER));
            break;
---- a/proxygen/lib/http/session/HQSession.h
-+++ b/proxygen/lib/http/session/HQSession.h
-@@ -2067,7 +2067,10 @@
-       {SettingsId::MAX_HEADER_LIST_SIZE, hq::kDefaultEgressMaxHeaderListSize},
-       {SettingsId::_HQ_QPACK_BLOCKED_STREAMS,
-        hq::kDefaultEgressQpackBlockedStream},
--      {SettingsId::WT_INITIAL_MAX_DATA, quic::kMaxVarInt},
-+      // No WT_INITIAL_MAX_DATA: Safari (26.x) opens no WebTransport session to
-+      // a server that sends it, at any value. Nothing on this side enforces
-+      // the figure (WebTransportImpl's receive window starts at kMaxVarInt),
-+      // so leaving it out changes no limit, only what the peer is told.
-   };
-   HTTPSettings ingressSettings_;
-   uint64_t wtInitialSendWindow_{quic::kMaxVarInt};
+@@ -2498,7 +2499,18 @@
+   peerAddr_ = quic::toFollySocketAddress(sock_->getPeerAddress());
+   // TODO: invoke socket.start() here
+   resetTimeout();
+-  detail::setEgressWtH3Settings(egressSettings_);
++  if (isDownstream(direction_)) {
++    // A server announces no WebTransport flow-control settings, including the
++    // ones setEgressWtH3Settings adds once H3_WT_ENABLED is on: Safari (26.x)
++    // opens no session to a server that sends WT_INITIAL_MAX_DATA or the
++    // WT_INITIAL_MAX_STREAMS pair, at any value. Nothing on this side
++    // enforces the figure (WebTransportImpl's receive window starts at
++    // kMaxVarInt), so leaving it out changes no limit, only what the peer is
++    // told. A client still announces them.
++    egressSettings_.unsetSetting(SettingsId::WT_INITIAL_MAX_DATA);
++  } else {
++    detail::setEgressWtH3Settings(egressSettings_);
++  }
+ }
+ 
+ void HQSession::HQStreamTransportBase::checkForDetach() {
