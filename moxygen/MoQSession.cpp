@@ -1056,7 +1056,10 @@ StreamPublisherImpl::ensureWriteHandle() {
     return folly::unit;
   }
   if (streamComplete_) {
-    if (cancelled_) {
+    // A transport that goes down cancels its streams too, before it reports the
+    // session's end. Those writes have to fail hard, so that the forwarder
+    // removes the subscriber.
+    if (cancelled_ && publisher_ && publisher_->getWebTransport()) {
       return folly::makeUnexpected(MoQPublishError(
           MoQPublishError::CANCELLED, "Write after stream cancelled"));
     }

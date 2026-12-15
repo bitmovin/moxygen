@@ -629,6 +629,38 @@ CO_TEST_P_X(PreDraft18Test, UnsubscribeAfterPublishDoneResetsFinishedSubgroup) {
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 
+// A transport that goes down cancels its streams before the session ends. The
+// next write must not look like a STOP_SENDING, or the forwarder would keep the
+// dead subscriber.
+CO_TEST_P_X(MoQSessionTest, WriteAfterSessionEndIsNotCancelled) {
+  co_await setupMoQSession();
+  std::shared_ptr<TrackConsumer> pub;
+  expectSubscribe([&](auto sub, auto p) -> TaskSubscribeResult {
+    pub = p;
+    co_return makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
+  });
+  auto sg = std::make_shared<testing::NiceMock<MockSubgroupConsumer>>();
+  ON_CALL(*sg, object(_, _, _, _)).WillByDefault(testing::Return(folly::unit));
+  EXPECT_CALL(*subscribeCallback_, beginSubgroup(_, _, _, _))
+      .WillRepeatedly(testing::Return(sg));
+  EXPECT_CALL(*subscribeCallback_, publishDone(_))
+      .WillRepeatedly(testing::Return(folly::unit));
+  auto res = co_await clientSession_->subscribe(
+      getSubscribe(kTestTrackName), subscribeCallback_);
+  EXPECT_FALSE(res.hasError());
+
+  auto subgroup = pub->beginSubgroup(0, 0, 0).value();
+  EXPECT_TRUE(subgroup->object(0, moxygen::test::makeBuf(10)).hasValue());
+  serverWt_->writeHandles[serverObjectStreamId(0)]->stopSending(0);
+  serverSession_->close(SessionCloseErrorCode::NO_ERROR);
+  auto late = subgroup->object(1, moxygen::test::makeBuf(10));
+  EXPECT_TRUE(late.hasError());
+  if (late.hasError()) {
+    EXPECT_EQ(late.error().code, MoQPublishError::API_ERROR);
+  }
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 // STOP_SENDING is about one stream. A CANCELLED write tells the forwarder to
 // give up on that subgroup only and to keep the subscription.
 CO_TEST_P_X(MoQSessionTest, StopSendingEndsOnlyItsSubgroup) {
