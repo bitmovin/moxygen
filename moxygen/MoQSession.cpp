@@ -1453,6 +1453,9 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   }
 
   void unsubscribe() {
+    // First, because the calls below can retire this publisher, and it has no
+    // transport to reset streams with after that.
+    resetDrainingStreams(ResetStreamErrorCode::CANCELLED);
     if (!subscriptionHandle_) {
       XLOG(ERR) << "Received Unsubscribe before sending SUBSCRIBE_OK id="
                 << requestID_ << " trackPub=" << this;
@@ -1461,7 +1464,6 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
       subscriptionHandle_->unsubscribe();
     }
     resetAllSubgroups(ResetStreamErrorCode::CANCELLED);
-    resetDrainingStreams(ResetStreamErrorCode::CANCELLED);
     subscriptionHandle_.reset();
   }
 
@@ -1512,13 +1514,14 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   // A stream leaves subgroups_ when its FIN is written, but on a congested
   // link most of it can still be waiting in the transport.
   void resetDrainingStreams(ResetStreamErrorCode code) {
-    // Each reset calls back into onStreamDrained.
-    auto streams = std::exchange(drainingStreams_, {});
-    auto* wt = getWebTransport();
-    if (!wt) {
-      return;
-    }
-    for (auto streamID : streams) {
+    while (!drainingStreams_.empty()) {
+      // Looked up each time: a reset runs callbacks that can close the session.
+      auto* wt = getWebTransport();
+      if (!wt) {
+        return;
+      }
+      const auto streamID = *drainingStreams_.begin();
+      drainingStreams_.erase(drainingStreams_.begin());
       XLOG(DBG4) << "Resetting finished stream id=" << streamID
                  << " tp=" << this;
       // Fails if the transport closed the stream in the meantime.
