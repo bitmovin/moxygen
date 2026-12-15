@@ -6,6 +6,7 @@
 
 #include "moxygen/MoQSession.h"
 #include <folly/Chrono.h>
+#include <folly/container/F14Set.h>
 #include <folly/coro/Baton.h>
 #include <folly/coro/Collect.h>
 #include <folly/coro/FutureUtil.h>
@@ -426,6 +427,9 @@ class StreamPublisherImpl
 
     refCountForCallbacks_--;
     if (refCountForCallbacks_ == 0) {
+      if (streamComplete_) {
+        publisher_->onStreamDrained(id);
+      }
       keepaliveForDeliveryCallbacks_.reset();
     }
   }
@@ -480,6 +484,7 @@ class StreamPublisherImpl
 
   std::shared_ptr<MoQSession::PublisherImpl> publisher_{nullptr};
   bool streamComplete_{false};
+  bool cancelled_{false}; // Reset by the session, not the caller
   std::optional<folly::CancellationCallback> cancelCallback_;
   proxygen::WebTransport::StreamWriteHandle* writeHandle_{nullptr};
   StreamType streamType_;
@@ -528,6 +533,7 @@ StreamPublisherImpl::StreamPublisherImpl(
                          << " streamID=" << writeHandle_->getID()
                          << " with errorCode="
                          << folly::to_underlying(errorCode);
+              cancelled_ = true;
               this->reset(errorCode);
             }
           });
@@ -630,6 +636,7 @@ void StreamPublisherImpl::setWriteHandle(
       XLOG(DBG0) << "Peer requested write termination id="
                  << writeHandle_->getID() << " code=" << (ex ? ex->what() : "")
                  << " sgp=" << this;
+      cancelled_ = true;
       reset(ResetStreamErrorCode::CANCELLED);
     }
   });
@@ -745,10 +752,15 @@ StreamPublisherImpl::writeToStream(bool finStream, bool endObject) {
     }
     refCountForCallbacks_++;
   }
+  // The handle is invalid once the FIN is written.
+  const auto streamID = writeHandle->getID();
   auto writeRes = writeHandle->writeStreamData(
       writeBuf_.move(), finStream, deliveryCallback);
   if (writeRes.hasValue()) {
     if (finStream) {
+      if (refCountForCallbacks_ > 0) {
+        publisher_->onStreamDraining(streamID);
+      }
       onStreamComplete();
     }
     return folly::unit;
@@ -1044,8 +1056,13 @@ StreamPublisherImpl::ensureWriteHandle() {
     return folly::unit;
   }
   if (streamComplete_) {
-    // TODO: return CANCELLED if after stop sending, since that's not an API
-    // error
+    // A transport that goes down cancels its streams too, before it reports the
+    // session's end. Those writes have to fail hard, so that the forwarder
+    // removes the subscriber.
+    if (cancelled_ && publisher_ && publisher_->getWebTransport()) {
+      return folly::makeUnexpected(MoQPublishError(
+          MoQPublishError::CANCELLED, "Write after stream cancelled"));
+    }
     return folly::makeUnexpected(MoQPublishError(
         MoQPublishError::API_ERROR, "Write after stream complete or reset"));
   }
@@ -1439,6 +1456,9 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
   }
 
   void unsubscribe() {
+    // First, because the calls below can retire this publisher, and it has no
+    // transport to reset streams with after that.
+    resetDrainingStreams(ResetStreamErrorCode::CANCELLED);
     if (!subscriptionHandle_) {
       XLOG(ERR) << "Received Unsubscribe before sending SUBSCRIBE_OK id="
                 << requestID_ << " trackPub=" << this;
@@ -1492,6 +1512,36 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
       // reset will invoke onStreamComplete, which erases from subgroups_
       it->second->reset(code);
     }
+  }
+
+  // A stream leaves subgroups_ when its FIN is written, but on a congested
+  // link most of it can still be waiting in the transport.
+  void resetDrainingStreams(ResetStreamErrorCode code) {
+    while (!drainingStreams_.empty()) {
+      // Looked up each time: a reset runs callbacks that can close the session.
+      auto* wt = getWebTransport();
+      if (!wt) {
+        return;
+      }
+      const auto streamID = *drainingStreams_.begin();
+      drainingStreams_.erase(drainingStreams_.begin());
+      XLOG(DBG4) << "Resetting finished stream id=" << streamID
+                 << " tp=" << this;
+      // Fails if the transport closed the stream in the meantime.
+      if (wt->resetStream(
+                streamID, toWireResetStreamErrorCode(code, getVersion()))
+              .hasValue()) {
+        MOQ_PUBLISHER_STATS(getPublisherStatsCallback(), onSubgroupReset, code);
+      }
+    }
+  }
+
+  void onStreamDraining(uint64_t streamID) override {
+    drainingStreams_.insert(streamID);
+  }
+
+  void onStreamDrained(uint64_t streamID) override {
+    drainingStreams_.erase(streamID);
   }
 
   // TrackConsumer overrides
@@ -1549,6 +1599,7 @@ class MoQSession::TrackPublisherImpl : public MoQSession::PublisherImpl,
       std::pair<uint64_t, uint64_t>,
       std::shared_ptr<StreamPublisherImpl>>
       subgroups_;
+  folly::F14FastSet<uint64_t> drainingStreams_;
   uint64_t streamCount_{0};
   bool forward_;
   std::shared_ptr<DeliveryCallback> deliveryCallback_;
@@ -4586,8 +4637,9 @@ void MoQSession::onUnsubscribe(Unsubscribe unsubscribe) {
   // and open TrackReceiveStates
   auto pubTrackIt = pubTracks_.find(unsubscribe.requestID);
   if (pubTrackIt == pubTracks_.end()) {
-    XLOG(ERR) << "Unsubscribe track not found id=" << unsubscribe.requestID
-              << " sess=" << this;
+    // Normal when PUBLISH_DONE and UNSUBSCRIBE cross on the wire.
+    XLOG(DBG1) << "Unsubscribe track not found id=" << unsubscribe.requestID
+               << " sess=" << this;
     return;
   }
   // Holds a ref so the erase below can't destroy it out from under the stat.
