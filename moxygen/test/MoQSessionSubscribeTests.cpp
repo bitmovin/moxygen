@@ -509,6 +509,51 @@ CO_TEST_P_X(MoQSessionTest, Unsubscribe) {
   co_await unsubscribeInvoked;
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
+// A subgroup leaves the publisher when its FIN is written. On a slow link the
+// transport still holds its data then, and UNSUBSCRIBE has to reset it too.
+CO_TEST_P_X(MoQSessionTest, UnsubscribeResetsFinishedSubgroupInTransport) {
+  co_await setupMoQSession();
+  std::shared_ptr<TrackConsumer> pub;
+  std::shared_ptr<MockSubscriptionHandle> handle;
+  expectSubscribe([&](auto sub, auto p) -> TaskSubscribeResult {
+    pub = p;
+    handle = makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
+    co_return handle;
+  });
+  auto sg = std::make_shared<testing::NiceMock<MockSubgroupConsumer>>();
+  ON_CALL(*sg, object(_, _, _, _)).WillByDefault(testing::Return(folly::unit));
+  EXPECT_CALL(*subscribeCallback_, beginSubgroup(_, _, _, _))
+      .WillRepeatedly(testing::Return(sg));
+  auto res = co_await clientSession_->subscribe(
+      getSubscribe(kTestTrackName), subscribeCallback_);
+  EXPECT_FALSE(res.hasError());
+
+  auto delivered = pub->beginSubgroup(0, 0, 0).value();
+  EXPECT_TRUE(
+      delivered->object(0, moxygen::test::makeBuf(10), noExtensions(), true)
+          .hasValue());
+  auto waiting = pub->beginSubgroup(1, 0, 0).value();
+  serverWt_->writeHandles[serverObjectStreamId(1)]->setImmediateDelivery(false);
+  EXPECT_TRUE(
+      waiting->object(0, moxygen::test::makeBuf(10), noExtensions(), true)
+          .hasValue());
+  co_await rescheduleN(2);
+
+  // The first stream is delivered, so there is one to reset.
+  EXPECT_CALL(
+      *serverPublisherStatsCallback_,
+      onSubgroupReset(ResetStreamErrorCode::CANCELLED));
+  folly::coro::Baton unsubscribed;
+  EXPECT_CALL(*handle, unsubscribe).WillOnce([&] { unsubscribed.post(); });
+  res.value()->unsubscribe();
+  co_await unsubscribed;
+  co_await rescheduleN(2);
+  EXPECT_FALSE(serverWt_->writeHandles[serverObjectStreamId(0)]
+                   ->getWriteErr()
+                   .has_value());
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+
 // STOP_SENDING is about one stream. A CANCELLED write tells the forwarder to
 // give up on that subgroup only and to keep the subscription.
 CO_TEST_P_X(MoQSessionTest, StopSendingEndsOnlyItsSubgroup) {

@@ -1,0 +1,22 @@
+Let WebTransport::resetStream(id) reset a stream whose FIN is written
+
+WebTransportImpl drops a stream's write handle as soon as it passes the FIN to
+the transport, so resetStream(id) answered INVALID_STREAM_ID from then on. On a
+congested link most of the stream can still be waiting in the transport at that
+point, and the application had no way left to stop it. MOQT requires it to: a
+publisher that receives UNSUBSCRIBE resets every open stream of the
+subscription.
+
+--- a/proxygen/lib/http/webtransport/WebTransportImpl.h
++++ b/proxygen/lib/http/webtransport/WebTransportImpl.h
+@@ -182,7 +182,9 @@
+       uint64_t id, uint32_t error) override {
+     auto it = wtEgressStreams_.find(id);
+     if (it == wtEgressStreams_.end()) {
+-      return folly::makeUnexpected(WebTransport::ErrorCode::INVALID_STREAM_ID);
++      // The handle goes away when the FIN is written, but the transport can
++      // still hold unsent data. It fails the reset of a stream it has closed.
++      return tp_.resetWebTransportEgress(id, error);
+     }
+     return it->second.resetStream(error);
+   }

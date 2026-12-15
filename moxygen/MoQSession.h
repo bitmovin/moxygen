@@ -502,6 +502,12 @@ class MoQSession : public Subscriber,
 
     virtual void onStreamComplete(const ObjectHeader& finalHeader) = 0;
 
+    // The stream's FIN is written, but the transport still holds data for it.
+    virtual void onStreamDraining(uint64_t /*streamID*/) {}
+
+    // The transport delivered or dropped everything written to the stream.
+    virtual void onStreamDrained(uint64_t /*streamID*/) {}
+
     // While this is true the publisher must stay in MoQSession::pubTracks_:
     // its data streams still route buffer accounting, stats and stream-close
     // notifications through session_.
