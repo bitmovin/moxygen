@@ -4631,8 +4631,9 @@ void MoQSession::onUnsubscribe(Unsubscribe unsubscribe) {
   // and open TrackReceiveStates
   auto pubTrackIt = pubTracks_.find(unsubscribe.requestID);
   if (pubTrackIt == pubTracks_.end()) {
-    XLOG(ERR) << "Unsubscribe track not found id=" << unsubscribe.requestID
-              << " sess=" << this;
+    // Normal when PUBLISH_DONE and UNSUBSCRIBE cross on the wire.
+    XLOG(DBG1) << "Unsubscribe track not found id=" << unsubscribe.requestID
+               << " sess=" << this;
     return;
   }
   // Holds a ref so the erase below can't destroy it out from under the stat.

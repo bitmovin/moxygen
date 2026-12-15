@@ -6,9 +6,40 @@
 
 #include "moxygen/test/MoQSessionTestCommon.h"
 
+#include <folly/ScopeGuard.h>
+#include <folly/Synchronized.h>
+#include <folly/logging/LogCategory.h>
+#include <folly/logging/LogHandler.h>
+#include <folly/logging/LogHandlerConfig.h>
+#include <folly/logging/LogMessage.h>
+#include <folly/logging/LoggerDB.h>
+
 using namespace moxygen;
 using namespace moxygen::test;
 using testing::_;
+
+namespace {
+class ErrorLogRecorder : public folly::LogHandler {
+ public:
+  void handleMessage(
+      const folly::LogMessage& message,
+      const folly::LogCategory* /*handlerCategory*/) override {
+    if (message.getLevel() >= folly::LogLevel::ERR) {
+      messages_.wlock()->push_back(message.getMessage());
+    }
+  }
+  void flush() override {}
+  folly::LogHandlerConfig getConfig() const override {
+    return folly::LogHandlerConfig{"recorder"};
+  }
+  std::vector<std::string> messages() const {
+    return messages_.copy();
+  }
+
+ private:
+  folly::Synchronized<std::vector<std::string>> messages_;
+};
+} // namespace
 
 // === SUBSCRIBE tests ===
 
@@ -968,6 +999,49 @@ CO_TEST_P_X(MoQSessionTest, UnsubscribeWithinPublishDone) {
   trackConsumer->publishDone(
       getTrackEndedPublishDone(subscribeRequest.requestID));
   co_await publishDone_;
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
+// PUBLISH_DONE and UNSUBSCRIBE can cross on the wire, so an UNSUBSCRIBE for a
+// subscription that has ended is not an error. Draft 18 has no UNSUBSCRIBE.
+CO_TEST_P_X(PreDraft18Test, UnsubscribeAfterPublishDoneLogsNoError) {
+  co_await setupMoQSession();
+  std::shared_ptr<TrackConsumer> trackConsumer;
+  expectSubscribe([&](auto sub, auto pub) -> TaskSubscribeResult {
+    trackConsumer = pub;
+    co_return makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
+  });
+  auto subscribeRequest = getSubscribe(kTestTrackName);
+  auto res =
+      co_await clientSession_->subscribe(subscribeRequest, subscribeCallback_);
+  EXPECT_FALSE(res.hasError());
+  EXPECT_CALL(*subscribeCallback_, publishDone(_))
+      .WillOnce(testing::Invoke([&](const auto&) {
+        publishDone_.post();
+        res.value()->unsubscribe();
+        return folly::unit;
+      }));
+  folly::coro::Baton unsubscribed;
+  EXPECT_CALL(*serverPublisherStatsCallback_, onUnsubscribe()).WillOnce([&] {
+    unsubscribed.post();
+  });
+
+  auto errors = std::make_shared<ErrorLogRecorder>();
+  auto* rootCategory = folly::LoggerDB::get().getCategory("");
+  auto handlers = rootCategory->getHandlers();
+  rootCategory->addHandler(errors);
+  SCOPE_EXIT {
+    rootCategory->replaceHandlers(handlers);
+  };
+  trackConsumer->publishDone(
+      getTrackEndedPublishDone(subscribeRequest.requestID));
+  co_await publishDone_;
+  co_await unsubscribed;
+  co_await rescheduleN(2);
+  EXPECT_THAT(
+      errors->messages(),
+      testing::Not(
+          testing::Contains(
+              testing::HasSubstr("Unsubscribe track not found"))));
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
 CO_TEST_P_X(MoQSessionTest, PublishDoneIgnoredAfterClose) {
