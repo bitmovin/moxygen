@@ -509,6 +509,45 @@ CO_TEST_P_X(MoQSessionTest, Unsubscribe) {
   co_await unsubscribeInvoked;
   clientSession_->close(SessionCloseErrorCode::NO_ERROR);
 }
+// STOP_SENDING is about one stream. A CANCELLED write tells the forwarder to
+// give up on that subgroup only and to keep the subscription.
+CO_TEST_P_X(MoQSessionTest, StopSendingEndsOnlyItsSubgroup) {
+  co_await setupMoQSession();
+  std::shared_ptr<TrackConsumer> pub;
+  expectSubscribe([&](auto sub, auto p) -> TaskSubscribeResult {
+    pub = p;
+    co_return makeSubscribeOkResult(sub, AbsoluteLocation{0, 0});
+  });
+  auto sg = std::make_shared<testing::NiceMock<MockSubgroupConsumer>>();
+  ON_CALL(*sg, object(_, _, _, _)).WillByDefault(testing::Return(folly::unit));
+  EXPECT_CALL(*subscribeCallback_, beginSubgroup(_, _, _, _))
+      .WillRepeatedly(testing::Return(sg));
+  auto res = co_await clientSession_->subscribe(
+      getSubscribe(kTestTrackName), subscribeCallback_);
+  EXPECT_FALSE(res.hasError());
+
+  auto stopped = pub->beginSubgroup(0, 0, 0).value();
+  EXPECT_TRUE(stopped->object(0, moxygen::test::makeBuf(10)).hasValue());
+  serverWt_->writeHandles[serverObjectStreamId(0)]->stopSending(0);
+  auto late = stopped->object(1, moxygen::test::makeBuf(10));
+  EXPECT_TRUE(late.hasError());
+  if (late.hasError()) {
+    EXPECT_EQ(late.error().code, MoQPublishError::CANCELLED);
+  }
+
+  auto next = pub->beginSubgroup(1, 0, 0);
+  EXPECT_TRUE(next.hasValue());
+  if (next.hasValue()) {
+    EXPECT_TRUE(
+        next.value()
+            ->object(0, moxygen::test::makeBuf(10), noExtensions(), true)
+            .hasValue());
+  }
+  co_await rescheduleN(2);
+  EXPECT_CALL(*subscribeCallback_, publishDone(_))
+      .WillOnce(testing::Return(folly::unit));
+  clientSession_->close(SessionCloseErrorCode::NO_ERROR);
+}
 CO_TEST_P_X(MoQSessionTest, SubscribeException) {
   co_await setupMoQSession();
   std::shared_ptr<SubgroupConsumer> subgroupConsumer = nullptr;
